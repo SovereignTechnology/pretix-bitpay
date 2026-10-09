@@ -3,6 +3,7 @@ import json
 import logging
 import requests
 import urllib.parse
+from datetime import timedelta
 from decimal import Decimal
 from django.conf import settings
 from django.contrib import messages
@@ -13,6 +14,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.functional import cached_property
+from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django.views import View
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -63,14 +65,37 @@ def redirect_view(request, *args, **kwargs):
         return r
 
 
+# BitPay-compatible invoice statuses (BTCPay's legacy API), as this plugin treats them:
+#   new        nothing received yet
+#   paid       the full amount has been SEEN. On-chain this is 0 confirmations: it can still be
+#              double-spent, so it must not issue a ticket. The order is held instead (below).
+#   confirmed  final under the invoice's transactionSpeed ("medium" = 1 confirmation on BTCPay);
+#              Lightning invoices arrive here directly
+#   complete   settled
+#   expired    not (fully) paid in time
+#   invalid    paid, then reversed or never confirmed (double spend, reorg)
+CONFIRMED_STATES = ("confirmed", "complete")
+SEEN_STATE = "paid"
+FAILED_STATES = ("expired", "invalid")
+# How long an order stays reserved once its payment has been seen but is not yet final, so the
+# seat cannot expire under a buyer who has already paid. 24 h covers a slow first confirmation.
+HOLD_WHILE_CONFIRMING = timedelta(hours=24)
+
+
 @csrf_exempt
 @require_POST
 def webhook(request, *args, **kwargs):
-    event_json = json.loads(request.body.decode("utf-8"))
-    if "data" not in event_json and "id" in event_json:
-        objid = event_json["id"]
-    else:
-        objid = event_json["data"]["id"]
+    # The body is only used to find the invoice id. Its status is never trusted: process_invoice
+    # fetches the invoice from the payment provider with the paired (signed) client.
+    try:
+        event_json = json.loads(request.body.decode("utf-8"))
+        if "data" not in event_json and "id" in event_json:
+            objid = event_json["id"]
+        else:
+            objid = event_json["data"]["id"]
+        objid = str(objid)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return HttpResponseBadRequest("Invalid notification")
     try:
         rso = ReferencedBitPayObject.objects.select_related(
             "order", "order__event"
@@ -83,9 +108,24 @@ def webhook(request, *args, **kwargs):
         return HttpResponse("Unable to detect event", status=200)
 
 
+def _hold_order(order, src):
+    """Keep a pending order from expiring while its seen payment confirms."""
+    if order.status != Order.STATUS_PENDING:
+        return
+    until = now() + HOLD_WHILE_CONFIRMING
+    if order.expires is None or order.expires < until:
+        order.expires = until
+        order.save(update_fields=["expires"])
+        order.log_action(
+            "pretix_bitpay.order.held",
+            data={"until": until.isoformat(), "invoice": src.get("id")},
+        )
+
+
 def process_invoice(order, payment, invoice_id):
     prov = BitPay(order.event)
     src = prov.client.get_invoice(invoice_id)
+    status = src.get("status")
 
     if not payment:
         payment = order.payments.filter(
@@ -104,20 +144,45 @@ def process_invoice(order, payment, invoice_id):
         order.refresh_from_db()
         payment.refresh_from_db()
 
-        if src["status"] == "new":
+        if status == "new":
             pass
-        elif src["status"] in ("paid", "confirmed", "complete"):
+        elif status == SEEN_STATE:
+            # Seen, not final: never confirm here (that would issue a ticket on 0 confirmations).
+            if payment.state == OrderPayment.PAYMENT_STATE_CREATED:
+                payment.state = OrderPayment.PAYMENT_STATE_PENDING
+                payment.info = json.dumps(src)
+                payment.save(update_fields=["state", "info"])
+            _hold_order(order, src)
+        elif status in CONFIRMED_STATES:
             if payment.state in (
                 OrderPayment.PAYMENT_STATE_CREATED,
                 OrderPayment.PAYMENT_STATE_PENDING,
             ):
+                payment.info = json.dumps(src)
                 try:
                     payment.confirm()
                 except LockTimeoutException:
                     return HttpResponse("Lock timeout, please try again.", status=503)
-                except Quota.QuotaExceededException:
+                except Quota.QuotaExceededException as e:
+                    # Paid in full, but the seats are gone (the order expired and its quota was
+                    # sold). The money is held, no ticket is issued: an organizer must refund it by
+                    # hand. Keep the payment PENDING and raise a notification for it.
+                    if payment.state == OrderPayment.PAYMENT_STATE_CREATED:
+                        payment.state = OrderPayment.PAYMENT_STATE_PENDING
+                    payment.save(update_fields=["state", "info"])
+                    order.log_action(
+                        "pretix_bitpay.payment.quota_exceeded",
+                        data={
+                            "local_id": payment.local_id,
+                            "invoice": src.get("id"),
+                            "amount": str(payment.amount),
+                            "message": str(e),
+                        },
+                    )
                     return HttpResponse("Quota exceeded.", status=200)
-        elif src["status"] == ("expired", "invalid"):
+        elif status in FAILED_STATES:
+            # Upstream compared the status with the TUPLE ("expired", "invalid"), which is never
+            # true, so expired and invalid invoices never failed their payment.
             if payment.state in (
                 OrderPayment.PAYMENT_STATE_CREATED,
                 OrderPayment.PAYMENT_STATE_PENDING,
@@ -133,7 +198,11 @@ def process_invoice(order, payment, invoice_id):
                         "info": json.dumps(src),
                     },
                 )
-            elif order.state in OrderPayment.PAYMENT_STATE_CONFIRMED:
+            elif payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED:
+                # Upstream read `order.state in PAYMENT_STATE_CONFIRMED`: Order has no `state`
+                # (it is `status`), so this branch raised AttributeError once the comparison
+                # above was fixed. A confirmed payment that the provider now calls invalid was
+                # reversed after confirmation: record it as an external refund.
                 payment.state = OrderPayment.PAYMENT_STATE_FAILED
                 payment.info = json.dumps(src)
                 payment.save()
