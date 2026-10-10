@@ -165,11 +165,11 @@ def process_invoice(order, payment, invoice_id):
                     return HttpResponse("Lock timeout, please try again.", status=503)
                 except Quota.QuotaExceededException as e:
                     # Paid in full, but the seats are gone (the order expired and its quota was
-                    # sold). The money is held, no ticket is issued: an organizer must refund it by
-                    # hand. Keep the payment PENDING and raise a notification for it.
-                    if payment.state == OrderPayment.PAYMENT_STATE_CREATED:
-                        payment.state = OrderPayment.PAYMENT_STATE_PENDING
-                    payment.save(update_fields=["state", "info"])
+                    # sold). pretix's confirm() has already recorded the PAYMENT as confirmed (it
+                    # commits the payment before it checks the quota; every pretix provider sees
+                    # this), but the ORDER stays expired and no ticket is issued. The money is
+                    # held: an organizer must refund it by hand (the order's payment -> Refund ->
+                    # manual), which needs exactly this confirmed payment. Raise a notification.
                     order.log_action(
                         "pretix_bitpay.payment.quota_exceeded",
                         data={

@@ -6,7 +6,8 @@ The SovTech fixes to process_invoice (sovtech-fixes branch), each pinned by a te
 3. `expired` / `invalid` fail the payment (upstream compared a string with a tuple: never true).
 4. `invalid` after confirmation is recorded as an external refund (upstream read `order.state`,
    which does not exist, so this branch raised once (3) was fixed).
-5. A payment confirming after the seats are gone keeps no ticket, stays pending, and logs the
+5. A payment confirming after the seats are gone keeps no ticket (the order stays expired; pretix
+   itself records the payment as confirmed, which is what a manual refund needs), and logs the
    notification action an organizer can subscribe to.
 6. The webhook body's status is never trusted; malformed bodies are a 400, not a 500.
 """
@@ -129,7 +130,7 @@ def test_paid_after_the_seats_are_gone_keeps_no_ticket(env, fake):
     r = run(fake, order, payment, "confirmed")
     assert r.status_code == 200
     assert order.status == Order.STATUS_EXPIRED
-    assert payment.state == OrderPayment.PAYMENT_STATE_PENDING
+    assert payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
     assert order.all_logentries().filter(action_type="pretix_bitpay.payment.quota_exceeded").count() == 1
 
 
