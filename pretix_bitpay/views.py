@@ -26,7 +26,7 @@ from pretix.control.permissions import event_permission_required
 from pretix.multidomain.urlreverse import build_absolute_uri, eventreverse
 
 from .models import ReferencedBitPayObject
-from .payment import BitPay
+from .payment import BTCPAY_TIMEOUT, BitPay
 
 logger = logging.getLogger(__name__)
 
@@ -340,8 +340,9 @@ def auth_start(request, **kwargs):
                 "facade": "merchant",
                 "id": sin,
             },
+            timeout=BTCPAY_TIMEOUT,
         )
-    except requests.ConnectionError:
+    except requests.RequestException:  # a timeout too, not only a refused connection
         messages.error(request, _("Communication with BitPay was not successful."))
     else:
         if r.status_code == 200:

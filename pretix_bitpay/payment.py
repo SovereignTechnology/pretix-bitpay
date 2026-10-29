@@ -1,5 +1,6 @@
 from typing import Union
 
+import functools
 import hashlib
 import json
 import logging
@@ -23,6 +24,11 @@ from requests import RequestException
 from .models import ReferencedBitPayObject
 
 logger = logging.getLogger(__name__)
+
+# Every call to BTCPay runs inside a web request on one of the shop's few sync gunicorn workers.
+# Without a timeout, a BTCPay that stops answering holds that worker until gunicorn kills it (30 s),
+# and two such calls stall every page of the shop. (connect, read) seconds, under gunicorn's 30.
+BTCPAY_TIMEOUT = (5, 15)
 
 
 class BitPay(BasePaymentProvider):
@@ -175,11 +181,15 @@ class BitPay(BasePaymentProvider):
     def client(self):
         from btcpay import BTCPayClient
 
-        return BTCPayClient(
+        client = BTCPayClient(
             host=self.settings.url,
             pem=self.settings.pem,
             tokens={"merchant": self.settings.token},
         )
+        # btcpay-python builds a bare requests.Session and passes no timeout; all its calls
+        # (s.get / s.post) go through Session.request, so the default is bound there.
+        client.s.request = functools.partial(client.s.request, timeout=BTCPAY_TIMEOUT)
+        return client
 
     def execute_payment(self, request: HttpRequest, payment: OrderPayment):
         request.session["payment_bitpay_order_secret"] = payment.order.secret
@@ -283,7 +293,11 @@ class BitPay(BasePaymentProvider):
         }
         try:
             response = requests.post(
-                uri, data=payload, headers=headers, verify=self.client.verify
+                uri,
+                data=payload,
+                headers=headers,
+                verify=self.client.verify,
+                timeout=BTCPAY_TIMEOUT,
             )
         except Exception:
             logger.exception("Failure during bitpay refund.")
