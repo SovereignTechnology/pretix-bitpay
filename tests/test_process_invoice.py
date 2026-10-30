@@ -10,6 +10,8 @@ The SovTech fixes to process_invoice (sovtech-fixes branch), each pinned by a te
    itself records the payment as confirmed, which is what a manual refund needs), and logs the
    notification action an organizer can subscribe to.
 6. The webhook body's status is never trusted; malformed bodies are a 400, not a 500.
+7. That notification action is a registered notification type for the event, and builds a
+   notification naming the order (pretix 2026.9 reworked notification types, #6462).
 """
 import json
 from datetime import timedelta
@@ -20,6 +22,7 @@ from django.utils.timezone import now
 from pretix.base.models import (
     Event, Item, Order, OrderPayment, OrderPosition, OrderRefund, Organizer, Quota,
 )
+from pretix.base.notifications import get_all_notification_types
 
 from pretix_bitpay import views
 from pretix_bitpay.models import ReferencedBitPayObject
@@ -132,6 +135,19 @@ def test_paid_after_the_seats_are_gone_keeps_no_ticket(env, fake):
     assert order.status == Order.STATUS_EXPIRED
     assert payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
     assert order.all_logentries().filter(action_type="pretix_bitpay.payment.quota_exceeded").count() == 1
+
+
+def test_paid_after_the_seats_are_gone_notifies(env, fake):
+    other, other_pay = make_order(env, "OTHER", ref="INV2")
+    run(fake, other, other_pay, "confirmed", inv="INV2")
+    order, payment = make_order(env, "LATE2", status=Order.STATUS_EXPIRED, expires_in=-timedelta(hours=1))
+    run(fake, order, payment, "confirmed")
+    logentry = order.all_logentries().get(action_type="pretix_bitpay.payment.quota_exceeded")
+    types = get_all_notification_types(order.event)
+    assert "pretix_bitpay.payment.quota_exceeded" in types
+    n = types["pretix_bitpay.payment.quota_exceeded"].build_notification(logentry)
+    assert "LATE2" in n.title
+    assert "/orders/LATE2/" in n.url
 
 
 def test_webhook_rejects_malformed_bodies(env, fake, client):
