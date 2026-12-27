@@ -194,6 +194,16 @@ class BitPay(BasePaymentProvider):
     def execute_payment(self, request: HttpRequest, payment: OrderPayment):
         request.session["payment_bitpay_order_secret"] = payment.order.secret
 
+        # "Re-try payment" pressed in the seconds before BTCPay reported the first payment.
+        if (
+            payment.order.payments.filter(
+                provider=self.identifier, state=OrderPayment.PAYMENT_STATE_PENDING
+            )
+            .exclude(pk=payment.pk)
+            .exists()
+        ):
+            raise PaymentException(_("A payment is currently pending for this order."))
+
         try:
             inv = self.client.create_invoice(
                 {
@@ -257,7 +267,10 @@ class BitPay(BasePaymentProvider):
         }
         return template.render(ctx)
 
-    abort_pending_allowed = True
+    # Pending means here: the money has been seen. pretix then offers no "Re-try payment", which would
+    # ask a buyer who has paid to pay again. A payment nobody has sent anything for is only "created",
+    # and pretix always lets go of that.
+    abort_pending_allowed = False
 
     def payment_refund_supported(self, payment: OrderPayment):
         return True

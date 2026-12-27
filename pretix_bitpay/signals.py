@@ -10,6 +10,8 @@ from pretix.base.signals import (
     requiredaction_display,
 )
 
+from .alerts import ALERT, reason_text
+
 
 @receiver(register_payment_providers, dispatch_uid="payment_bitpay")
 def register_payment_provider(sender, **kwargs):
@@ -49,27 +51,42 @@ def pretixcontrol_action_display(sender, action, request, **kwargs):
         "pretix_bitpay.order.held": _(
             "The payment has been seen but is not final yet; the order is held until it confirms."
         ),
-        "pretix_bitpay.payment.quota_exceeded": _(
-            "The payment confirmed after the order's seats were gone. No ticket was issued: "
-            "refund this payment by hand."
-        ),
     }
 )
 class BitPayOrderLogEntryType(OrderLogEntryType):
     pass
 
 
+@log_entry_types.new()
+class BitPayAlertLogEntryType(OrderLogEntryType):
+    action_type = ALERT
+
+    def display(self, logentry, data):
+        return str(reason_text(data))
+
+
 @receiver(register_notification_types, dispatch_uid="bitpay_notification_types")
 def register_bitpay_notification_types(sender, **kwargs):
-    # A paid order with no seat is money held without a ticket: someone must refund it, so it is a
-    # notification an organizer can subscribe to (Account -> Notifications), not just a log line.
+    # Money that arrived without becoming a ticket needs a person, so it is a notification an
+    # organizer can subscribe to (Account -> Notifications), not just a log line.
     from pretix.base.notifications import ParametrizedOrderNotificationType
 
+    class AlertNotificationType(ParametrizedOrderNotificationType):
+        def build_notification(self, logentry):
+            n = super().build_notification(logentry)
+            data = logentry.parsed_data
+            n.detail = str(reason_text(data))
+            if data.get("received"):
+                n.add_attribute(_("Received"), data["received"])
+            if data.get("invoice"):
+                n.add_attribute(_("Invoice ID"), data["invoice"])
+            return n
+
     return [
-        ParametrizedOrderNotificationType(
+        AlertNotificationType(
             sender,
-            "pretix_bitpay.payment.quota_exceeded",
-            _("Crypto payment received, but no seats left (refund by hand)"),
-            _("Order {order.code} was paid after its seats were sold. Refund it by hand."),
+            ALERT,
+            _("Crypto payment received that needs a look (no ticket, late, or twice)"),
+            _("Order {order.code}: a crypto payment needs a look"),
         )
     ]

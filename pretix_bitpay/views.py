@@ -23,8 +23,10 @@ from django.views.decorators.http import require_POST
 from pretix.base.models import Order, OrderPayment, Quota
 from pretix.base.services.locking import LockTimeoutException
 from pretix.control.permissions import event_permission_required
+from pretix.helpers import OF_SELF
 from pretix.multidomain.urlreverse import build_absolute_uri, eventreverse
 
+from . import alerts
 from .models import ReferencedBitPayObject
 from .payment import BTCPAY_TIMEOUT, BitPay
 
@@ -77,6 +79,9 @@ def redirect_view(request, *args, **kwargs):
 CONFIRMED_STATES = ("confirmed", "complete")
 SEEN_STATE = "paid"
 FAILED_STATES = ("expired", "invalid")
+# `exceptionStatus` of an expired invoice whose whole amount came in afterwards. BitPay's docs say
+# "paidLate"; BTCPay sends "paidLater" (InvoiceEntity.cs, and the shop's own history of 2026).
+LATE_EXCEPTIONS = ("paidLate", "paidLater")
 # How long an order stays reserved once its payment has been seen but is not yet final, so the
 # seat cannot expire under a buyer who has already paid. 24 h covers a slow first confirmation.
 HOLD_WHILE_CONFIRMING = timedelta(hours=24)
@@ -125,7 +130,6 @@ def _hold_order(order, src):
 def process_invoice(order, payment, invoice_id):
     prov = BitPay(order.event)
     src = prov.client.get_invoice(invoice_id)
-    status = src.get("status")
 
     if not payment:
         payment = order.payments.filter(
@@ -136,87 +140,139 @@ def process_invoice(order, payment, invoice_id):
         payment = order.payments.create(
             state=OrderPayment.PAYMENT_STATE_CREATED,
             provider="bitpay",
-            amount=Decimal(src["amount"]),
+            amount=Decimal(str(src["price"])),
             info=json.dumps(src),
         )
 
-    with transaction.atomic():
-        order.refresh_from_db()
-        payment.refresh_from_db()
-
-        if status == "new":
-            pass
-        elif status == SEEN_STATE:
-            # Seen, not final: never confirm here (that would issue a ticket on 0 confirmations).
-            if payment.state == OrderPayment.PAYMENT_STATE_CREATED:
-                payment.state = OrderPayment.PAYMENT_STATE_PENDING
-                payment.info = json.dumps(src)
-                payment.save(update_fields=["state", "info"])
-            _hold_order(order, src)
-        elif status in CONFIRMED_STATES:
-            if payment.state in (
-                OrderPayment.PAYMENT_STATE_CREATED,
-                OrderPayment.PAYMENT_STATE_PENDING,
+    try:
+        with transaction.atomic():
+            # The order first, then the payment, like the team's own buttons in pretix: what is decided
+            # here cannot be overtaken by the order running out, by "Mark as paid" or by a second webhook.
+            order = Order.objects.select_for_update(of=OF_SELF).get(pk=order.pk)
+            payment = OrderPayment.objects.select_for_update(of=OF_SELF).get(
+                pk=payment.pk
+            )
+            if (
+                payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
+                and src.get("status") in FAILED_STATES
             ):
-                payment.info = json.dumps(src)
-                try:
-                    payment.confirm()
-                except LockTimeoutException:
-                    return HttpResponse("Lock timeout, please try again.", status=503)
-                except Quota.QuotaExceededException as e:
-                    # Paid in full, but the seats are gone (the order expired and its quota was
-                    # sold). pretix's confirm() has already recorded the PAYMENT as confirmed (it
-                    # commits the payment before it checks the quota; every pretix provider sees
-                    # this), but the ORDER stays expired and no ticket is issued. The money is
-                    # held: an organizer must refund it by hand (the order's payment -> Refund ->
-                    # manual), which needs exactly this confirmed payment. Raise a notification.
-                    order.log_action(
-                        "pretix_bitpay.payment.quota_exceeded",
-                        data={
-                            "local_id": payment.local_id,
-                            "invoice": src.get("id"),
-                            "amount": str(payment.amount),
-                            "message": str(e),
-                        },
-                    )
-                    return HttpResponse("Quota exceeded.", status=200)
-        elif status in FAILED_STATES:
-            # Upstream compared the status with the TUPLE ("expired", "invalid"), which is never
-            # true, so expired and invalid invoices never failed their payment.
-            if payment.state in (
-                OrderPayment.PAYMENT_STATE_CREATED,
-                OrderPayment.PAYMENT_STATE_PENDING,
-            ):
-                payment.state = OrderPayment.PAYMENT_STATE_FAILED
-                payment.info = json.dumps(src)
-                payment.save()
-                payment.order.log_action(
-                    "pretix.event.order.payment.failed",
-                    {
-                        "local_id": payment.local_id,
-                        "provider": payment.provider,
-                        "info": json.dumps(src),
-                    },
-                )
-            elif payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED:
-                # Upstream read `order.state in PAYMENT_STATE_CONFIRMED`: Order has no `state`
-                # (it is `status`), so this branch raised AttributeError once the comparison
-                # above was fixed. A confirmed payment that the provider now calls invalid was
-                # reversed after confirmation: record it as an external refund.
-                payment.state = OrderPayment.PAYMENT_STATE_FAILED
-                payment.info = json.dumps(src)
-                payment.save()
-                payment.create_external_refund()
-                payment.order.log_action(
-                    "pretix.event.order.payment.failed",
-                    {
-                        "local_id": payment.local_id,
-                        "provider": payment.provider,
-                        "info": json.dumps(src),
-                    },
-                )
-
+                # Taking a ticket's payment back needs today's answer: this one may have waited for the
+                # lock while the team settled the invoice.
+                src = prov.client.get_invoice(invoice_id)
+            _apply_invoice(order, payment, src)
+    except LockTimeoutException:
+        # Outside the transaction on purpose. pretix's confirm() saves the payment as confirmed BEFORE
+        # it waits for its locks; answering from the inside would keep that without the order being
+        # paid, and the provider's next try would find a confirmed payment and do nothing.
+        return HttpResponse("Lock timeout, please try again.", status=503)
     return HttpResponse(status=200)
+
+
+def _apply_invoice(order, payment, src):
+    status = src.get("status")
+    exception = src.get("exceptionStatus") or ""
+    unpaid = (OrderPayment.PAYMENT_STATE_CREATED, OrderPayment.PAYMENT_STATE_PENDING)
+    # pretix gives a payment up when the buyer presses "Re-try payment", when the team marks the order
+    # as paid in cash, and when the invoice ends. Its invoice can still be paid, so money that arrives
+    # counts in these states too (pretix's own Stripe and PayPal plugins do the same).
+    given_up = (OrderPayment.PAYMENT_STATE_CANCELED, OrderPayment.PAYMENT_STATE_FAILED)
+
+    if status == SEEN_STATE:
+        # Seen, not final: never confirm here (that would issue a ticket on 0 confirmations).
+        _wait_for_payment(payment, src)
+        _hold_order(order, src)
+    elif status in CONFIRMED_STATES:
+        if payment.state in unpaid + given_up:
+            _confirm(order, payment, src)
+        elif (
+            payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
+            and alerts.paid_too_much(src)
+        ):
+            alerts.alert(order, payment, src, alerts.OVER)
+    elif status in FAILED_STATES:
+        # Upstream compared the status with the TUPLE ("expired", "invalid"), which is never
+        # true, so expired and invalid invoices never failed their payment.
+        if payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED:
+            # Upstream read `order.state in PAYMENT_STATE_CONFIRMED`: Order has no `state`
+            # (it is `status`), so this branch raised AttributeError once the comparison
+            # above was fixed. A confirmed payment that the provider now calls invalid was
+            # reversed after confirmation: record it as an external refund.
+            _fail(payment, src)
+            payment.create_external_refund()
+            return
+
+        late = status == "expired" and (
+            exception in LATE_EXCEPTIONS or alerts.paid_in_full(src)
+        )
+        if late and order.status in (Order.STATUS_PENDING, Order.STATUS_EXPIRED):
+            # All of it, but after the end, and BTCPay never says whether it was confirmed. No ticket
+            # without a look by the team; until then the place is kept and the buyer is not asked to
+            # pay again. "Mark as settled" in BTCPay arrives here as `complete`.
+            if _wait_for_payment(payment, src):
+                _hold_order(order, src)
+        elif payment.state in unpaid:
+            _fail(payment, src)
+
+        # "marked": the team itself ended this invoice in BTCPay.
+        if exception != "marked" and (
+            alerts.received(src) or exception.startswith("paid")
+        ):
+            if status == "invalid":
+                reason = alerts.UNCONFIRMED
+            else:
+                reason = alerts.LATE if late else alerts.PART
+            alerts.alert(order, payment, src, reason)
+
+
+def _wait_for_payment(payment, src):
+    """Money is on its way: back to pending, from which pretix offers the buyer no second payment."""
+    if payment.state not in (
+        OrderPayment.PAYMENT_STATE_CREATED,
+        OrderPayment.PAYMENT_STATE_CANCELED,
+        OrderPayment.PAYMENT_STATE_FAILED,
+    ):
+        return False
+    payment.state = OrderPayment.PAYMENT_STATE_PENDING
+    payment.info = json.dumps(src)
+    payment.save(update_fields=["state", "info"])
+    return True
+
+
+def _fail(payment, src):
+    payment.state = OrderPayment.PAYMENT_STATE_FAILED
+    payment.info = json.dumps(src)
+    payment.save()
+    payment.order.log_action(
+        "pretix.event.order.payment.failed",
+        {
+            "local_id": payment.local_id,
+            "provider": payment.provider,
+            "info": json.dumps(src),
+        },
+    )
+
+
+def _confirm(order, payment, src):
+    payment.info = json.dumps(src)
+    try:
+        payment.confirm()
+    except Quota.QuotaExceededException as e:
+        # Paid in full, but the order had expired (and its quota was sold, or late payments are not
+        # accepted). pretix's confirm() has already recorded the PAYMENT as confirmed (it commits the
+        # payment before it checks the quota; every pretix provider sees this), but the ORDER stays
+        # expired and no ticket is issued. An organizer must refund it by hand (the order's payment ->
+        # Refund -> manual), which needs exactly this confirmed payment.
+        alerts.alert(order, payment, src, alerts.NO_SEAT, message=str(e))
+        return
+
+    # confirm() returns quietly when the order is already paid, canceled, or costs more than this.
+    order.refresh_from_db()
+    if order.pending_sum < 0:
+        alerts.alert(order, payment, src, alerts.TWICE)
+    elif order.status != Order.STATUS_PAID:
+        alerts.alert(order, payment, src, alerts.SHORT)
+    elif alerts.paid_too_much(src):
+        alerts.alert(order, payment, src, alerts.OVER)
 
 
 @event_permission_required("can_change_event_settings")
@@ -274,14 +330,13 @@ class BitPayOrderView:
 @method_decorator(xframe_options_exempt, "dispatch")
 class ReturnView(BitPayOrderView, View):
     def get(self, request, *args, **kwargs):
-        with transaction.atomic():
+        # No transaction around this: process_invoice has its own, which must be able to roll back, and
+        # it asks the provider first, for which no lock on the order should be held.
+        self.order.refresh_from_db()
+        if self.order.status != Order.STATUS_PAID:
+            process_invoice(self.order, self.payment, self.payment.info_data["id"])
             self.order.refresh_from_db()
-            if self.order.status == Order.STATUS_PAID:
-                return self._redirect_to_order()
-
-            payment_data = self.payment.info_data
-            process_invoice(self.order, self.payment, payment_data["id"])
-            return self._redirect_to_order()
+        return self._redirect_to_order()
 
     def _redirect_to_order(self):
         if self.request.session.get("payment_bitpay_order_secret") != self.order.secret:
